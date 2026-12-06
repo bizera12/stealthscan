@@ -21,6 +21,15 @@ Performs a small set of read-only, low-profile checks against a web target:
   * JS endpoint finder (--js-scan): downloads the page's scripts and
     extracts API endpoints and potential secrets (heuristics only -
     verify anything it flags manually)
+  * WordPress checks (--wp-check): version, plugins/themes, xmlrpc.php,
+    wp-json user enumeration (detection only, no exploitation)
+  * Port scan (--port-scan): sequential TCP connect scan of common ports
+  * Wayback Machine (--wayback): historical URLs from web.archive.org
+  * Tech detection (--tech-detect): fingerprint CMS/framework from
+    headers, cookies and HTML markers
+  * Robots/sitemap auto-read (--robots-sitemap): parse robots.txt
+    Disallow entries and sitemap.xml, then probe the paths
+  * HTML report (--html-report): self-contained HTML report file
 
 Everything is done with plain sequential GET requests, realistic headers,
 random delays and jitter, so the scan stays quiet and does not hammer the
@@ -38,7 +47,9 @@ License: MIT
 """
 
 import argparse
+import datetime
 import gzip
+import html
 import ipaddress
 import json
 import random
@@ -51,7 +62,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 
 BANNER = r"""
    _____ _             _ _   _ ____
@@ -242,6 +253,67 @@ SECRET_PATTERNS = [
     ("private_key",
      re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
     ("slack_token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
+]
+
+
+# ---------------------------------------------------------------------------
+# WordPress checks (--wp-check)
+# ---------------------------------------------------------------------------
+
+_WP_GENERATOR_RE = re.compile(
+    r"""<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']""",
+    re.IGNORECASE)
+_WP_VERSION_RE = re.compile(r"WordPress\s+(\d+\.\d+(?:\.\d+)?)",
+                            re.IGNORECASE)
+_WP_README_VERSION_RE = re.compile(r"Version\s+(\d+\.\d+(?:\.\d+)?)")
+_WP_VER_PARAM_RE = re.compile(r"[?&]ver=(\d+\.\d+(?:\.\d+)?)")
+_WP_PLUGIN_RE = re.compile(r"/wp-content/plugins/([A-Za-z0-9_-]+)/")
+_WP_THEME_RE = re.compile(r"/wp-content/themes/([A-Za-z0-9_-]+)/")
+
+# ---------------------------------------------------------------------------
+# Port scan (--port-scan)
+# ---------------------------------------------------------------------------
+
+DEFAULT_PORTS = [21, 22, 23, 25, 53, 80, 110, 143, 443, 445, 993, 995,
+                 1723, 3306, 3389, 5432, 5900, 6379, 8080, 8443, 8888,
+                 9000, 27017]
+
+PORT_SERVICES = {
+    21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS",
+    80: "HTTP", 110: "POP3", 143: "IMAP", 443: "HTTPS", 445: "SMB",
+    993: "IMAPS", 995: "POP3S", 1723: "PPTP", 3306: "MySQL",
+    3389: "RDP", 5432: "PostgreSQL", 5900: "VNC", 6379: "Redis",
+    8080: "HTTP-alt", 8443: "HTTPS-alt", 8888: "HTTP-alt",
+    9000: "PHP-FPM / HTTP-alt", 27017: "MongoDB",
+}
+
+# ---------------------------------------------------------------------------
+# Tech detection (--tech-detect)
+# ---------------------------------------------------------------------------
+
+# Each rule: (name, [(source, needle)]). source is one of "server",
+# "x-powered-by", "cookie", "body", "generator". A rule matches when ANY
+# of its signals matches; the first match is reported as evidence.
+TECH_RULES = [
+    ("WordPress", [("body", "wp-content"), ("body", "wp-includes"),
+                   ("generator", "wordpress")]),
+    ("Laravel", [("cookie", "laravel_session"), ("body", "laravel"),
+                 ("x-powered-by", "laravel")]),
+    ("Django", [("cookie", "csrftoken"), ("generator", "django")]),
+    ("Flask", [("server", "flask"), ("x-powered-by", "flask")]),
+    ("Ruby on Rails", [("server", "rails"),
+                       ("server", "phusion passenger")]),
+    ("Next.js", [("body", "/_next/"), ("body", "__next_data__")]),
+    ("Nuxt.js", [("body", "__nuxt__"), ("body", "/_nuxt/")]),
+    ("Angular", [("body", "ng-version")]),
+    ("React", [("body", "data-reactroot"), ("body", "__react")]),
+    ("Joomla", [("generator", "joomla")]),
+    ("Drupal", [("generator", "drupal"), ("body", "drupal")]),
+    ("Magento", [("body", "magento"), ("cookie", "magento")]),
+    ("PHP", [("x-powered-by", "php"), ("server", "php"),
+             ("cookie", "phpsessid")]),
+    ("ASP.NET", [("x-powered-by", "asp.net"), ("server", "asp.net"),
+                 ("cookie", "asp.net_sessionid")]),
 ]
 
 
@@ -534,6 +606,11 @@ class StealthScanner:
             "subdomains": None,
             "dir_brute": None,
             "js_scan": None,
+            "wordpress": None,
+            "ports": None,
+            "wayback": None,
+            "tech": None,
+            "robots_sitemap": None,
         }
 
     # -- request plumbing ---------------------------------------------------
@@ -1037,6 +1114,411 @@ class StealthScanner:
         self.report["js_scan"] = results
         return True
 
+    # -- WordPress checks ----------------------------------------------------
+
+    def wp_check(self):
+        """Detect WordPress, version, plugins/themes, xmlrpc, wp-json.
+
+        Detection only - no exploitation, no brute force. Results go to
+        report["wordpress"].
+        """
+        print("== WordPress checks for {} ==".format(self.target))
+
+        if self.homepage_body is not None:
+            status, body = self.homepage_status, self.homepage_body
+        else:
+            status, _, body = self.get(self.target + "/")
+        if status is None:
+            log_warn("Could not fetch homepage: {}".format(body))
+            return False
+
+        result = {
+            "detected": False,
+            "version": None,
+            "plugins": [],
+            "themes": [],
+            "xmlrpc": False,
+            "wp_json": False,
+            "wp_json_namespaces": [],
+            "users": [],
+        }
+        body_low = body.lower()
+
+        # --- detection signals ---------------------------------------------
+        wp_signals = []
+        gen_match = _WP_GENERATOR_RE.search(body)
+        generator = gen_match.group(1) if gen_match else None
+        if generator and "wordpress" in generator.lower():
+            wp_signals.append('meta generator "{}"'.format(generator))
+        if "wp-content" in body_low:
+            wp_signals.append("wp-content in HTML")
+        if "wp-includes" in body_low:
+            wp_signals.append("wp-includes in HTML")
+        for probe in ("/wp-login.php", "/wp-admin/"):
+            st, _, _ = self.get(self.target + probe)
+            if st in (200, 301, 302, 307, 308):
+                wp_signals.append("{} -> {}".format(probe, st))
+            self._sleep_jitter()
+
+        result["detected"] = bool(wp_signals)
+        if not result["detected"]:
+            log_info("No WordPress signals found (checked generator, "
+                     "wp-content/wp-includes, /wp-login.php, /wp-admin/)")
+            self.report["wordpress"] = result
+            return True
+        log_warn("WordPress detected: {}".format("; ".join(wp_signals)))
+
+        # --- version (generator, then readme.html, then ?ver= params) -----
+        version = None
+        if generator:
+            m = _WP_VERSION_RE.search(generator)
+            if m:
+                version = m.group(1)
+        if version is None:
+            m = _WP_VERSION_RE.search(body)
+            if m:
+                version = m.group(1)
+        if version is None:
+            st, _, readme = self.get(self.target + "/readme.html")
+            if st == 200:
+                m = _WP_README_VERSION_RE.search(readme)
+                if m:
+                    version = m.group(1)
+            self._sleep_jitter()
+        if version is None:
+            vers = _WP_VER_PARAM_RE.findall(body)
+            if vers:
+                # Most common ?ver= value among enqueued assets.
+                counts = {}
+                for v in vers:
+                    counts[v] = counts.get(v, 0) + 1
+                version = sorted(counts.items(),
+                                 key=lambda kv: -kv[1])[0][0]
+        result["version"] = version
+        if version:
+            log_ok("WordPress version: {}".format(version))
+        else:
+            log_info("WordPress version: unknown")
+
+        # --- plugins / themes ------------------------------------------------
+        result["plugins"] = sorted(set(_WP_PLUGIN_RE.findall(body)))
+        result["themes"] = sorted(set(_WP_THEME_RE.findall(body)))
+        if result["plugins"]:
+            log_ok("Plugins ({}): {}".format(len(result["plugins"]),
+                                             ", ".join(result["plugins"])))
+        else:
+            log_info("No plugins found in homepage HTML")
+        if result["themes"]:
+            log_ok("Themes ({}): {}".format(len(result["themes"]),
+                                            ", ".join(result["themes"])))
+        else:
+            log_info("No themes found in homepage HTML")
+
+        # --- xmlrpc.php --------------------------------------------------------
+        st, _, xml_body = self.get(self.target + "/xmlrpc.php")
+        if "xml-rpc server accepts post requests only" in xml_body.lower():
+            result["xmlrpc"] = True
+            log_warn("xmlrpc.php ENABLED (HTTP {}) - can be abused for "
+                     "brute-force amplification; detection only, no "
+                     "brute force attempted".format(st))
+        else:
+            log_ok("xmlrpc.php not enabled (HTTP {})".format(st))
+        self._sleep_jitter()
+
+        # --- wp-json -------------------------------------------------------------
+        st, _, json_body = self.get(self.target + "/wp-json/")
+        if st == 200:
+            try:
+                data = json.loads(json_body)
+                namespaces = data.get("namespaces", [])
+            except Exception:
+                namespaces = []
+            result["wp_json"] = True
+            result["wp_json_namespaces"] = namespaces
+            log_ok("wp-json available (HTTP 200), namespaces: {}".format(
+                ", ".join(namespaces) if namespaces else "-"))
+            if "wp/v2" in namespaces:
+                st2, _, users_body = self.get(
+                    self.target + "/wp-json/wp/v2/users")
+                if st2 == 200:
+                    try:
+                        users = json.loads(users_body)
+                    except Exception:
+                        users = None
+                    if isinstance(users, list):
+                        result["users"] = [
+                            {"id": u.get("id"), "slug": u.get("slug"),
+                             "name": u.get("name")} for u in users]
+                        log_warn("wp-json exposes {} user(s): {}".format(
+                            len(result["users"]),
+                            ", ".join(u.get("slug") or "?"
+                                      for u in result["users"])))
+                    else:
+                        log_info("wp-json users endpoint did not return "
+                                 "a list")
+                else:
+                    log_info("wp-json users endpoint HTTP {}".format(st2))
+                self._sleep_jitter()
+        else:
+            log_info("wp-json not available (HTTP {})".format(st))
+        self._sleep_jitter()
+
+        self.report["wordpress"] = result
+        return True
+
+    # -- Port scan -----------------------------------------------------------
+
+    def port_scan(self, ports=None):
+        """Sequential TCP connect scan of common ports (default list).
+
+        Noisy by nature - authorized targets only. Results go to
+        report["ports"] (open ports only).
+        """
+        if ports is None:
+            ports = list(DEFAULT_PORTS)
+        if not ports:
+            log_warn("No valid ports to scan (check --ports)")
+            return False
+        parsed = urllib.parse.urlparse(self.target)
+        host = (parsed.netloc or "").split(":")[0].lower()
+        if not host:
+            log_warn("Could not parse a host from target URL")
+            return False
+
+        print("== Port scan on {} ({} ports) ==".format(host, len(ports)))
+        print("    (Note: port scanning is noisy - only run it on targets "
+              "you are authorized to test.)")
+
+        ips = resolve_host(host)
+        if not ips:
+            log_warn("Could not resolve {} (DNS unavailable?)".format(host))
+            return False
+        ip = ips[0]
+        log_info("Scanning {} ({}), 1.5s timeout per port".format(host, ip))
+
+        open_ports = []
+        for port in ports:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(1.5)
+            try:
+                rc = sock.connect_ex((ip, port))
+            except Exception:
+                rc = -1
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            if rc == 0:
+                service = PORT_SERVICES.get(port, "unknown")
+                open_ports.append({"port": port, "service": service,
+                                   "state": "open"})
+                log_warn("Port {:>5} OPEN  ({})".format(port, service))
+
+        print("\n{} ports scanned, {} open.".format(len(ports),
+                                                    len(open_ports)))
+        self.report["ports"] = open_ports
+        return True
+
+    # -- Wayback Machine -----------------------------------------------------
+
+    def wayback(self):
+        """Fetch historical URLs from web.archive.org (CDX API).
+
+        Results go to report["wayback"] (list of URLs, capped at 200).
+        """
+        parsed = urllib.parse.urlparse(self.target)
+        domain = (parsed.netloc or "").split(":")[0].lower()
+        if not domain:
+            log_warn("Could not parse a domain from target URL")
+            return False
+
+        print("== Wayback Machine URLs for {} ==".format(domain))
+        cdx = ("http://web.archive.org/cdx/search/cdx?url={}/*"
+               "&output=json&fl=original&collapse=urlkey&limit=200").format(
+                   urllib.parse.quote(domain))
+        req = urllib.request.Request(
+            cdx, headers={"User-Agent": random.choice(USER_AGENTS)})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.load(resp)
+        except Exception as e:
+            log_warn("Wayback CDX request failed: {}".format(e))
+            self.report["wayback"] = []
+            return True
+
+        urls = []
+        for row in data:
+            if isinstance(row, list):
+                if not row:
+                    continue
+                url = row[0]
+            else:
+                url = str(row)
+            if url == "original":
+                continue
+            host = urllib.parse.urlparse(url).netloc.split(":")[0].lower()
+            if host == domain or host.endswith("." + domain):
+                if url not in urls:
+                    urls.append(url)
+            if len(urls) >= 200:
+                break
+
+        if not urls:
+            log_info("Wayback Machine returned no URLs for this domain")
+        else:
+            log_ok("Found {} historical URL(s)".format(len(urls)))
+            for url in urls[:30]:
+                print("    - {}".format(url))
+            if len(urls) > 30:
+                print("    ... and {} more (see JSON report)".format(
+                    len(urls) - 30))
+        self.report["wayback"] = urls
+        return True
+
+    # -- Tech detection ------------------------------------------------------
+
+    def tech_detect(self):
+        """Fingerprint CMS/framework from headers, cookies and HTML.
+
+        Results go to report["tech"] (list of {name, evidence}).
+        """
+        print("== Technology detection for {} ==".format(self.target))
+        status, headers, body = self.get(self.target + "/")
+        if status is None:
+            log_warn("Could not fetch homepage: {}".format(body))
+            return False
+
+        lowered = {k.lower(): str(v) for k, v in headers.items()}
+        gen = ""
+        m = _WP_GENERATOR_RE.search(body)
+        if m:
+            gen = m.group(1).lower()
+        sources = {
+            "server": lowered.get("server", "").lower(),
+            "x-powered-by": lowered.get("x-powered-by", "").lower(),
+            "cookie": lowered.get("set-cookie", "").lower(),
+            "body": body.lower(),
+            "generator": gen,
+        }
+
+        found = []
+        for name, signals in TECH_RULES:
+            for source, needle in signals:
+                if needle in sources.get(source, ""):
+                    found.append({
+                        "name": name,
+                        "evidence": '{} contains "{}"'.format(source,
+                                                              needle),
+                    })
+                    break
+
+        if not found:
+            log_info("No known technology fingerprints matched")
+        else:
+            for entry in found:
+                log_ok("{}  (evidence: {})".format(entry["name"],
+                                                   entry["evidence"]))
+        self.report["tech"] = found
+        self._sleep_jitter()
+        return True
+
+    # -- Robots.txt / sitemap auto-read --------------------------------------
+
+    def robots_sitemap(self):
+        """Fetch robots.txt + sitemap.xml, probe Disallow paths, list URLs.
+
+        Results go to report["robots_sitemap"].
+        """
+        print("== Robots.txt / sitemap for {} ==".format(self.target))
+        result = {
+            "robots_found": False,
+            "disallow": [],
+            "probed": [],
+            "sitemap_found": False,
+            "sitemap_urls": [],
+        }
+
+        # --- robots.txt ------------------------------------------------------
+        st, _, robots_body = self.get(self.target + "/robots.txt")
+        disallow = []
+        if st == 200:
+            result["robots_found"] = True
+            log_ok("robots.txt found (HTTP 200)")
+            for line in robots_body.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or ":" not in line:
+                    continue
+                key, _, val = line.partition(":")
+                if key.strip().lower() == "disallow":
+                    path = val.strip()
+                    if path and path not in disallow:
+                        disallow.append(path)
+            result["disallow"] = disallow[:30]
+            if disallow:
+                log_ok("{} Disallow entr{} (probing up to 30)".format(
+                    len(disallow), "y" if len(disallow) == 1 else "ies"))
+            else:
+                log_info("robots.txt has no Disallow entries")
+        else:
+            log_info("robots.txt not found (HTTP {})".format(st))
+        self._sleep_jitter()
+
+        for path in result["disallow"]:
+            url = self.target + path
+            st2, headers, _ = self.get(url, follow_redirects=False)
+            entry = {"path": path, "status": st2}
+            if st2 in (301, 302, 307, 308):
+                entry["location"] = {
+                    k.lower(): v for k, v in headers.items()}.get("location")
+            result["probed"].append(entry)
+            if st2 in (200, 301, 302, 307, 308, 401, 403):
+                log_warn("{}  -> {}  [interesting]".format(path, st2))
+            else:
+                log_info("{}  -> {}".format(path, st2))
+            self._sleep_jitter()
+
+        # --- sitemap.xml -------------------------------------------------------
+        st, _, sitemap_body = self.get(self.target + "/sitemap.xml")
+        urls = []
+        if st == 200:
+            result["sitemap_found"] = True
+            locs = [html.unescape(m.group(1).strip()) for m in
+                    re.finditer(r"<loc>\s*(.*?)\s*</loc>", sitemap_body,
+                                re.IGNORECASE | re.DOTALL)]
+            if "<sitemapindex" in sitemap_body.lower():
+                log_ok("sitemap.xml is an index ({} child sitemap(s)), "
+                       "following up to 3".format(len(locs)))
+                for child in locs[:3]:
+                    cst, _, cbody = self.get(child)
+                    if cst == 200:
+                        for m in re.finditer(
+                                r"<loc>\s*(.*?)\s*</loc>", cbody,
+                                re.IGNORECASE | re.DOTALL):
+                            loc = html.unescape(m.group(1).strip())
+                            if loc not in urls:
+                                urls.append(loc)
+                            if len(urls) >= 100:
+                                break
+                    self._sleep_jitter()
+                    if len(urls) >= 100:
+                        break
+            else:
+                urls = list(dict.fromkeys(locs))[:100]
+            result["sitemap_urls"] = urls
+            log_ok("sitemap.xml: {} URL(s) collected".format(len(urls)))
+            for url in urls[:10]:
+                print("    - {}".format(url))
+            if len(urls) > 10:
+                print("    ... and {} more (see JSON report)".format(
+                    len(urls) - 10))
+        else:
+            log_info("sitemap.xml not found (HTTP {})".format(st))
+        self._sleep_jitter()
+
+        self.report["robots_sitemap"] = result
+        return True
+
     # -- main flow -----------------------------------------------------------
 
     def run(self):
@@ -1080,6 +1562,304 @@ class StealthScanner:
 
 
 # ---------------------------------------------------------------------------
+# HTML report (--html-report)
+# ---------------------------------------------------------------------------
+
+def parse_ports(value):
+    """Parse a comma-separated port list; return a list of valid ints.
+
+    Returns None when value is None (caller uses the default list).
+    Invalid entries are ignored.
+    """
+    if value is None:
+        return None
+    ports = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            port = int(part)
+        except ValueError:
+            continue
+        if 1 <= port <= 65535 and port not in ports:
+            ports.append(port)
+    return ports
+
+
+def _badge(kind, text):
+    """A small colored badge: kind in ok/warn/info."""
+    return ('<span class="badge {}">{}</span>'.format(
+        html.escape(kind), html.escape(text)))
+
+
+def _esc(value):
+    return html.escape("" if value is None else str(value))
+
+
+def _section(title, body_html):
+    return "<section><h2>{}</h2>{}</section>".format(
+        html.escape(title), body_html)
+
+
+def _kv_table(rows):
+    """rows: list of (key, value_html) -> an HTML table."""
+    out = ["<table>"]
+    for key, val in rows:
+        out.append("<tr><th>{}</th><td>{}</td></tr>".format(
+            html.escape(str(key)), val))
+    out.append("</table>")
+    return "".join(out)
+
+
+def write_html_report(report, target, path):
+    """Write a self-contained HTML report (inline CSS only, no external
+    resources). Every dynamic value is html-escaped. Sections for
+    features that did not run say so explicitly."""
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    waf = report.get("waf") or []
+    sections = []
+
+    # -- summary -------------------------------------------------------------
+    summary_rows = [
+        ("Target", _esc(target)),
+        ("Tool", "StealthScan {}".format(_esc(report.get("version", "")))),
+        ("Generated", _esc(now)),
+        ("WAF / CDN", _esc(", ".join(waf)) if waf else "none detected"),
+    ]
+    sections.append(_section("Summary", _kv_table(summary_rows)))
+
+    # -- normal scan ---------------------------------------------------------
+    if report.get("reflected_canary") is None and not report.get("paths"):
+        sections.append(_section("Stealth scan", "<p>Not run.</p>"))
+    else:
+        scan_html = ""
+        headers = report.get("security_headers") or {}
+        rows = []
+        for name, present in headers.items():
+            rows.append((name, _badge("ok" if present else "warn",
+                                      "present" if present else "missing")))
+        scan_html += "<h3>Security headers</h3>" + _kv_table(rows)
+        paths = report.get("paths") or {}
+        if paths:
+            prows = [(p, _esc(str(s))) for p, s in sorted(paths.items())]
+            scan_html += "<h3>Sensitive paths</h3>" + _kv_table(prows)
+        canary = report.get("reflected_canary") or {}
+        if canary:
+            scan_html += "<p>Reflected canary: {}</p>".format(
+                _badge("warn" if canary.get("reflected") else "ok",
+                       "reflected" if canary.get("reflected")
+                       else "not reflected"))
+        sql = report.get("sql_error_probe") or {}
+        if sql:
+            hits = sql.get("error_strings_found") or []
+            scan_html += "<p>SQL error probe: {}</p>".format(
+                _badge("warn" if hits else "ok",
+                       "error strings: " + ", ".join(hits) if hits
+                       else "no error strings"))
+        sections.append(_section("Stealth scan", scan_html))
+
+    # -- find_origin -----------------------------------------------------------
+    fo = report.get("find_origin")
+    if fo is None:
+        sections.append(_section("Cloudflare origin discovery",
+                                 "<p>Not run.</p>"))
+    else:
+        rows = [("Behind Cloudflare",
+                 _badge("warn" if fo.get("behind_cloudflare") else "ok",
+                        "yes" if fo.get("behind_cloudflare") else "no"))]
+        if fo.get("cloudflare_ips"):
+            rows.append(("Cloudflare IPs",
+                         _esc(", ".join(fo["cloudflare_ips"]))))
+        fo_html = _kv_table(rows)
+        cands = fo.get("candidates") or []
+        if cands:
+            crows = [(c.get("ip"),
+                      "{} — HTTP {} — {}".format(
+                          c.get("confidence"), c.get("status"),
+                          c.get("title") or "-")) for c in cands]
+            fo_html += "<h3>Candidate origin IPs</h3>" + _kv_table(crows)
+        sections.append(_section("Cloudflare origin discovery", fo_html))
+
+    # -- subdomains --------------------------------------------------------------
+    subs = report.get("subdomains")
+    if subs is None:
+        sections.append(_section("Subdomain enumeration", "<p>Not run.</p>"))
+    elif not subs:
+        sections.append(_section("Subdomain enumeration",
+                                 "<p>No subdomains found.</p>"))
+    else:
+        rows = [(s.get("subdomain"),
+                 "{} — {} — HTTP {}".format(
+                     ", ".join(s.get("ips") or []) or "-",
+                     "live" if s.get("live") else "unreachable",
+                     s.get("status") if s.get("status") is not None
+                     else "-")) for s in subs]
+        sections.append(_section("Subdomain enumeration", _kv_table(rows)))
+
+    # -- dir_brute -----------------------------------------------------------------
+    db = report.get("dir_brute")
+    if db is None:
+        sections.append(_section("Directory brute-force", "<p>Not run.</p>"))
+    elif not db:
+        sections.append(_section("Directory brute-force",
+                                 "<p>No interesting paths found.</p>"))
+    else:
+        rows = [(d.get("path"),
+                 "HTTP {} {}".format(d.get("status"),
+                                     ("→ " + d["location"])
+                                     if d.get("location") else ""))
+                for d in db]
+        sections.append(_section("Directory brute-force", _kv_table(rows)))
+
+    # -- js_scan ---------------------------------------------------------------------
+    js = report.get("js_scan")
+    if js is None:
+        sections.append(_section("JS endpoint finder", "<p>Not run.</p>"))
+    elif not js:
+        sections.append(_section("JS endpoint finder",
+                                 "<p>No external scripts found.</p>"))
+    else:
+        parts = []
+        for entry in js:
+            parts.append("<h3>{}</h3>".format(_esc(entry.get("script_url"))))
+            eps = entry.get("endpoints") or []
+            if eps:
+                parts.append("<ul>{}</ul>".format("".join(
+                    "<li>{}</li>".format(_esc(e)) for e in eps)))
+            for s in entry.get("potential_secrets") or []:
+                parts.append("<p>{} {}</p>".format(
+                    _badge("warn", "POTENTIAL " + s.get("type", "")),
+                    _esc(s.get("snippet", ""))))
+        sections.append(_section("JS endpoint finder", "".join(parts)))
+
+    # -- wordpress ---------------------------------------------------------------------
+    wp = report.get("wordpress")
+    if wp is None:
+        sections.append(_section("WordPress checks", "<p>Not run.</p>"))
+    else:
+        rows = [
+            ("Detected", _badge("warn" if wp.get("detected") else "ok",
+                                "yes" if wp.get("detected") else "no")),
+            ("Version", _esc(wp.get("version") or "unknown")),
+            ("Plugins", _esc(", ".join(wp.get("plugins") or [])) or "-"),
+            ("Themes", _esc(", ".join(wp.get("themes") or [])) or "-"),
+            ("xmlrpc.php", _badge("warn" if wp.get("xmlrpc") else "ok",
+                                  "enabled" if wp.get("xmlrpc")
+                                  else "disabled")),
+            ("wp-json", _badge("ok" if wp.get("wp_json") else "info",
+                               "available" if wp.get("wp_json")
+                               else "not available")),
+        ]
+        wp_html = _kv_table(rows)
+        users = wp.get("users") or []
+        if users:
+            urows = [(u.get("slug"), "id {} — {}".format(
+                u.get("id"), u.get("name") or "-")) for u in users]
+            wp_html += "<h3>Exposed users (wp-json)</h3>" + _kv_table(urows)
+        sections.append(_section("WordPress checks", wp_html))
+
+    # -- ports -------------------------------------------------------------------------
+    ports = report.get("ports")
+    if ports is None:
+        sections.append(_section("Port scan", "<p>Not run.</p>"))
+    elif not ports:
+        sections.append(_section("Port scan",
+                                 "<p>No open ports found.</p>"))
+    else:
+        rows = [(str(p.get("port")), _esc(p.get("service", "")))
+                for p in ports]
+        sections.append(_section("Port scan", _kv_table(rows)))
+
+    # -- wayback -------------------------------------------------------------------------
+    wb = report.get("wayback")
+    if wb is None:
+        sections.append(_section("Wayback Machine", "<p>Not run.</p>"))
+    elif not wb:
+        sections.append(_section("Wayback Machine",
+                                 "<p>No historical URLs found.</p>"))
+    else:
+        items = "".join("<li>{}</li>".format(_esc(u)) for u in wb)
+        sections.append(_section(
+            "Wayback Machine",
+            "<p>{} historical URL(s)</p><ul>{}</ul>".format(len(wb), items)))
+
+    # -- tech ------------------------------------------------------------------------------
+    tech = report.get("tech")
+    if tech is None:
+        sections.append(_section("Technology detection", "<p>Not run.</p>"))
+    elif not tech:
+        sections.append(_section("Technology detection",
+                                 "<p>No technology fingerprints matched.</p>"))
+    else:
+        rows = [(t.get("name"), _esc(t.get("evidence", ""))) for t in tech]
+        sections.append(_section("Technology detection", _kv_table(rows)))
+
+    # -- robots_sitemap ------------------------------------------------------------------------
+    rs = report.get("robots_sitemap")
+    if rs is None:
+        sections.append(_section("Robots.txt / sitemap", "<p>Not run.</p>"))
+    else:
+        parts = []
+        parts.append("<p>robots.txt: {}</p>".format(
+            _badge("ok" if rs.get("robots_found") else "info",
+                   "found" if rs.get("robots_found") else "not found")))
+        dis = rs.get("disallow") or []
+        if dis:
+            parts.append("<h3>Disallow entries</h3><ul>{}</ul>".format(
+                "".join("<li>{}</li>".format(_esc(d)) for d in dis)))
+        probed = rs.get("probed") or []
+        if probed:
+            rows = [(p.get("path"), "HTTP {}".format(p.get("status")))
+                    for p in probed]
+            parts.append("<h3>Probed Disallow paths</h3>" + _kv_table(rows))
+        parts.append("<p>sitemap.xml: {}</p>".format(
+            _badge("ok" if rs.get("sitemap_found") else "info",
+                   "found" if rs.get("sitemap_found") else "not found")))
+        surls = rs.get("sitemap_urls") or []
+        if surls:
+            parts.append("<p>{} URL(s)</p><ul>{}</ul>".format(
+                len(surls),
+                "".join("<li>{}</li>".format(_esc(u)) for u in surls[:100])))
+        sections.append(_section("Robots.txt / sitemap", "".join(parts)))
+
+    # -- assemble -------------------------------------------------------------------------------
+    doc = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>StealthScan Report — {title}</title>
+<style>
+body{{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;
+padding:0 1em;color:#222}}
+h1{{border-bottom:2px solid #333;padding-bottom:.3em}}
+h2{{margin-top:1.5em;border-bottom:1px solid #ccc;padding-bottom:.2em}}
+table{{border-collapse:collapse;width:100%;margin:.5em 0}}
+th,td{{border:1px solid #ccc;padding:.4em .6em;text-align:left;
+vertical-align:top}}
+th{{background:#f0f0f0;width:30%}}
+.badge{{display:inline-block;padding:.1em .5em;border-radius:1em;
+font-size:.85em;font-weight:600;color:#fff}}
+.badge.ok{{background:#2e7d32}}
+.badge.warn{{background:#e65100}}
+.badge.info{{background:#616161}}
+footer{{margin-top:2em;color:#666;font-size:.85em;border-top:1px solid #ccc;
+padding-top:1em}}
+</style></head>
+<body>
+<h1>StealthScan Report</h1>
+<p>Target: <strong>{title}</strong><br>Generated: {now}</p>
+{sections}
+<footer>Generated by StealthScan — authorized use only. Only test targets
+you own or are authorized to test.</footer>
+</body></html>
+""".format(title=_esc(target), now=_esc(now),
+           sections="".join(sections))
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(doc)
+    return path
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1120,6 +1900,28 @@ def main(argv=None):
     parser.add_argument("--js-scan", action="store_true",
                         help="Download page scripts and extract API "
                              "endpoints and potential secrets")
+    parser.add_argument("--wp-check", action="store_true",
+                        help="WordPress checks: version, plugins/themes, "
+                             "xmlrpc.php, wp-json user enumeration "
+                             "(detection only)")
+    parser.add_argument("--port-scan", action="store_true",
+                        help="Sequential TCP connect scan of common ports "
+                             "(noisy - authorized targets only)")
+    parser.add_argument("--ports", default=None,
+                        help="Comma-separated port list for --port-scan, "
+                             'e.g. "80,443,8080" (default: common ports)')
+    parser.add_argument("--wayback", action="store_true",
+                        help="Fetch historical URLs from the Wayback "
+                             "Machine (web.archive.org CDX API)")
+    parser.add_argument("--tech-detect", action="store_true",
+                        help="Fingerprint CMS/framework from headers, "
+                             "cookies and HTML markers")
+    parser.add_argument("--robots-sitemap", action="store_true",
+                        help="Fetch robots.txt + sitemap.xml, probe "
+                             "Disallow paths, list sitemap URLs")
+    parser.add_argument("--html-report", default=None,
+                        help="Write a self-contained HTML report to this "
+                             "file (works together with --output)")
     parser.add_argument("--version", action="version",
                         version="stealthscan {}".format(VERSION))
     args = parser.parse_args(argv)
@@ -1150,6 +1952,16 @@ def main(argv=None):
         todo.append("dir")
     if args.js_scan:
         todo.append("js")
+    if args.wp_check:
+        todo.append("wp")
+    if args.port_scan:
+        todo.append("port")
+    if args.wayback:
+        todo.append("wayback")
+    if args.tech_detect:
+        todo.append("tech")
+    if args.robots_sitemap:
+        todo.append("robots")
     if args.scan or not todo:
         todo.append("scan")
 
@@ -1165,6 +1977,16 @@ def main(argv=None):
             ok = scanner.dir_brute(wordlist_file=args.wordlist) and ok
         elif section == "js":
             ok = scanner.js_scan() and ok
+        elif section == "wp":
+            ok = scanner.wp_check() and ok
+        elif section == "port":
+            ok = scanner.port_scan(ports=parse_ports(args.ports)) and ok
+        elif section == "wayback":
+            ok = scanner.wayback() and ok
+        elif section == "tech":
+            ok = scanner.tech_detect() and ok
+        elif section == "robots":
+            ok = scanner.robots_sitemap() and ok
         elif section == "scan":
             ok = scanner.run() and ok
 
@@ -1172,6 +1994,10 @@ def main(argv=None):
         with open(args.output, "w", encoding="utf-8") as f:
             json.dump(scanner.report, f, indent=2)
         print("\nJSON report written to: {}".format(args.output))
+
+    if args.html_report:
+        write_html_report(scanner.report, scanner.target, args.html_report)
+        print("\nHTML report written to: {}".format(args.html_report))
 
     return 0 if ok else 1
 

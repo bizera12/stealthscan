@@ -17,6 +17,12 @@ StealthScan performs a small set of read-only, low-profile checks over plain seq
 7. **Subdomain enumeration (`--enum-subdomains`)** — collects subdomains from crt.sh plus a built-in DNS wordlist (~40 common names), resolves each, probes it for liveness (one GET, https then http fallback), and marks whether it sits behind Cloudflare.
 8. **Directory brute-force (`--dir-brute`)** — checks a built-in wordlist of ~80 common paths (or a custom wordlist via `--wordlist`) and reports only interesting statuses: 200, redirects (with `Location`), 401, 403. 404s are counted quietly.
 9. **JS endpoint finder (`--js-scan`)** — downloads the page's `<script src>` files (max 10, max 1 MB each) and extracts absolute URLs and API-style paths (`/api/...`, `/v1/...`, `/graphql`, …) plus potential secrets (api keys, tokens, passwords, AWS keys, private keys, Slack tokens — heuristics only, flagged POTENTIAL for manual review).
+10. **WordPress checks (`--wp-check`)** — detects WordPress, finds its version (meta generator → `readme.html` → `?ver=` params), lists plugins/themes from the homepage HTML, checks whether `xmlrpc.php` is enabled, and reads the `wp-json` API (namespaces + exposed users). Detection only.
+11. **Port scan (`--port-scan`)** — sequential TCP connect scan of 23 common ports (or a custom list via `--ports`), with a service name for each open port.
+12. **Wayback Machine (`--wayback`)** — fetches historical URLs for the domain from web.archive.org's CDX API (up to 200, deduplicated, same-domain only).
+13. **Tech detection (`--tech-detect`)** — fingerprints the CMS/framework (WordPress, Laravel, Django, Flask, Rails, Next.js, Nuxt, Angular, React, Joomla, Drupal, Magento, PHP, ASP.NET) from `Server` / `X-Powered-By` headers, cookies, meta generator and HTML markers, with the matching evidence for each hit.
+14. **Robots/sitemap auto-read (`--robots-sitemap`)** — fetches `robots.txt`, probes every `Disallow:` path (up to 30) and reports interesting statuses, then fetches `sitemap.xml` (following up to 3 child sitemaps if it is an index) and lists up to 100 URLs.
+15. **HTML report (`--html-report <file>`)** — writes a self-contained HTML report (inline CSS only, no external resources, all dynamic content escaped) with one section per feature that ran and `[OK]` / `[!]` / `[-]` markers as colored badges. Works together with `--output` (JSON).
 
 ## How it stays stealthy
 
@@ -99,6 +105,78 @@ Downloads the homepage's external `<script src>` files (max 10 files, max 1 MB e
 
 **Limits:** only scripts linked from the homepage are fetched (inline `<script>` blocks are not analysed, and scripts loaded dynamically by other scripts are not followed). Minified bundles can produce false-positive secret matches.
 
+## New in v4: WordPress, ports, Wayback, tech, robots/sitemap, HTML report
+
+All six flags can be combined with each other and with `--scan` / `--find-origin` / `--enum-subdomains` / `--dir-brute` / `--js-scan`. Findings land in the JSON report under `wordpress`, `ports`, `wayback`, `tech` and `robots_sitemap` (each `null` when not run, same convention as v2/v3).
+
+### WordPress checks (`--wp-check`)
+
+```bash
+python3 stealthscan.py -u https://target.com --wp-check
+```
+
+1. Detects WordPress via the meta generator tag, `wp-content` / `wp-includes` in the HTML, and probes of `/wp-login.php` and `/wp-admin/`.
+2. Finds the version, in order: meta generator (`WordPress X.Y.Z`) → `readme.html` (`Version X.Y`) → the most common `?ver=` parameter on enqueued scripts.
+3. Lists plugins and themes found in the homepage HTML (`/wp-content/plugins/<name>/`, `/wp-content/themes/<name>/`).
+4. Checks `xmlrpc.php` — enabled if the response contains "XML-RPC server accepts POST requests only". Info-level finding only: xmlrpc can be abused for brute-force amplification, but StealthScan never attempts any brute force.
+5. Reads `/wp-json/` (namespaces) and, if `wp/v2` is present, `/wp-json/wp/v2/users` — reports how many users are exposed, with id/slug/name.
+
+**Limits:** version detection only works when the site leaks its version somewhere (many hardened sites hide it — then the version is reported "unknown"). Plugin/theme lists only cover what the homepage loads. User enumeration is detection only; a site that requires authentication for that endpoint simply returns no users.
+
+### Port scan (`--port-scan`, `--ports`)
+
+```bash
+# Default list of 23 common ports
+python3 stealthscan.py -u https://target.com --port-scan
+
+# Custom list (invalid entries ignored)
+python3 stealthscan.py -u https://target.com --port-scan --ports "80,443,8080,8443"
+```
+
+Sequential TCP `connect_ex` with a 1.5s timeout per port, hostname resolved once. Only open ports are printed, each with its common service name (21 FTP, 22 SSH, 80 HTTP, 443 HTTPS, 3306 MySQL, 5432 PostgreSQL, 6379 Redis, 27017 MongoDB, …).
+
+**Limits:** port scanning is noisy by nature — run it only on targets you are authorized to test, and expect a WAF/IPS to notice a full sweep. A filtered port (no response) looks the same as a closed one after the timeout. No banner grabbing is done; the service name comes from the port number, not from probing the service.
+
+### Wayback Machine (`--wayback`)
+
+```bash
+python3 stealthscan.py -u https://target.com --wayback
+```
+
+Queries the web.archive.org CDX API (`url=<domain>/*`, `output=json`, `collapse=urlkey`, `limit=200`), keeps only URLs on the target domain or its subdomains, prints the count plus the first 30, full list in the JSON report.
+
+**Limits:** only URLs the Wayback Machine actually archived are returned — a young or rarely-crawled site may return nothing. The CDX endpoint is a third-party service; if it is unreachable the check fails gracefully with a clear message.
+
+### Tech detection (`--tech-detect`)
+
+```bash
+python3 stealthscan.py -u https://target.com --tech-detect
+```
+
+One homepage fetch, then a modest rule set over `Server` / `X-Powered-By` headers, cookies, the meta generator and HTML markers: WordPress, Laravel, Django, Flask, Ruby on Rails, Next.js, Nuxt.js, Angular, React, Joomla, Drupal, Magento, PHP, ASP.NET. Each hit is printed with the evidence that matched (e.g. `cookie contains "laravel_session"`).
+
+**Limits:** fingerprinting is heuristic — a site can hide its stack (and a good one does), and a marker can also be a false positive (e.g. the word "laravel" in page text). Treat hits as hints, not proof.
+
+### Robots/sitemap auto-read (`--robots-sitemap`)
+
+```bash
+python3 stealthscan.py -u https://target.com --robots-sitemap
+```
+
+1. Fetches `/robots.txt`, parses `Disallow:` entries (up to 30) and probes each one, reporting interesting statuses (200/3xx/401/403) in the same style as `--dir-brute`.
+2. Fetches `/sitemap.xml`; if it is a sitemap index, follows up to 3 child sitemaps. Collects up to 100 `<loc>` URLs (first 10 printed, full list in JSON).
+
+**Limits:** a `Disallow:` entry returning 200 only means the path responds — check its content manually before calling it a finding. Sitemaps are capped at 100 URLs and 3 child sitemaps.
+
+### HTML report (`--html-report <file>`)
+
+```bash
+# JSON + HTML together
+python3 stealthscan.py -u https://target.com --scan --wp-check --tech-detect --output report.json --html-report report.html
+```
+
+Writes a single self-contained `.html` file: inline `<style>` only, no external resources, all dynamic content escaped. Title, summary (target, version, date, WAF), and one section per feature — sections for features that did not run say "Not run." instead of being silently missing. Findings use the same `[OK]` / `[!]` / `[-]` markers as colored badges (green / amber / grey). Open it in any browser; no server needed.
+
 ## Requirements
 
 - Python 3.7+ — nothing else. No pip packages needed.
@@ -138,8 +216,27 @@ python3 stealthscan.py -u https://target.com --dir-brute --wordlist mylist.txt
 # JS endpoint + potential-secret finder
 python3 stealthscan.py -u https://target.com --js-scan
 
+# WordPress checks (version, plugins/themes, xmlrpc, wp-json users)
+python3 stealthscan.py -u https://target.com --wp-check
+
+# Port scan (default 23 common ports, or a custom list)
+python3 stealthscan.py -u https://target.com --port-scan
+python3 stealthscan.py -u https://target.com --port-scan --ports "80,443,8080,8443"
+
+# Historical URLs from the Wayback Machine
+python3 stealthscan.py -u https://target.com --wayback
+
+# Technology fingerprinting
+python3 stealthscan.py -u https://target.com --tech-detect
+
+# Robots.txt / sitemap auto-read
+python3 stealthscan.py -u https://target.com --robots-sitemap
+
+# JSON + HTML report together
+python3 stealthscan.py -u https://target.com --scan --wp-check --tech-detect --output report.json --html-report report.html
+
 # Everything at once
-python3 stealthscan.py -u https://target.com --scan --find-origin --enum-subdomains --dir-brute --js-scan --output report.json
+python3 stealthscan.py -u https://target.com --scan --find-origin --enum-subdomains --dir-brute --js-scan --wp-check --port-scan --wayback --tech-detect --robots-sitemap --output report.json --html-report report.html
 ```
 
 ### Options
@@ -153,6 +250,13 @@ python3 stealthscan.py -u https://target.com --scan --find-origin --enum-subdoma
 | `--dir-brute` | — | Brute-force common directories/paths (built-in wordlist, or `--wordlist <file>`) |
 | `--wordlist` | — | Custom wordlist file for `--dir-brute` (one path per line) |
 | `--js-scan` | — | Download page scripts, extract API endpoints and potential secrets |
+| `--wp-check` | — | WordPress checks: version, plugins/themes, xmlrpc.php, wp-json users |
+| `--port-scan` | — | Sequential TCP connect scan of common ports (noisy — authorized targets only) |
+| `--ports` | — | Custom port list for `--port-scan`, e.g. `"80,443,8080"` |
+| `--wayback` | — | Fetch historical URLs from the Wayback Machine (CDX API) |
+| `--tech-detect` | — | Fingerprint CMS/framework from headers, cookies and HTML markers |
+| `--robots-sitemap` | — | Fetch robots.txt + sitemap.xml, probe Disallow paths, list sitemap URLs |
+| `--html-report` | — | Write a self-contained HTML report to this file (with `--output`) |
 | `--delay-min` | `1.0` | Minimum delay between requests (seconds) |
 | `--delay-max` | `3.0` | Maximum delay between requests (seconds) |
 | `--timeout` | `10` | Request timeout (seconds) |
