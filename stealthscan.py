@@ -11,6 +11,9 @@ Performs a small set of read-only, low-profile checks against a web target:
   * Common sensitive-path probing (robots.txt, .git/HEAD, .env, admin, ...)
   * Reflected-input probe using a harmless canary string (XSS indicator only)
   * Basic SQL-error probe (detection only, single quote in a parameter)
+  * Cloudflare origin discovery (--find-origin): find the real origin IP
+    via Certificate Transparency and forgotten subdomains, then verify it
+    with a direct HTTPS request (SNI + Host header set to the domain)
 
 Everything is done with plain sequential GET requests, realistic headers,
 random delays and jitter, so the scan stays quiet and does not hammer the
@@ -28,16 +31,20 @@ License: MIT
 """
 
 import argparse
+import gzip
+import ipaddress
 import json
 import random
 import re
+import socket
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 BANNER = r"""
    _____ _             _ _   _ ____
@@ -170,6 +177,216 @@ SQL_ERROR_PATTERNS = [
 
 
 # ---------------------------------------------------------------------------
+# Cloudflare origin discovery (--find-origin)
+# ---------------------------------------------------------------------------
+
+# Published Cloudflare IPv4 ranges (https://www.cloudflare.com/ips).
+# NOTE: 104.16.0.0 is a /13, NOT /12 - 104.28.0.0/14 is not Cloudflare.
+# Refresh this list from cloudflare.com/ips if Cloudflare publishes changes.
+CLOUDFLARE_IPV4_RANGES = [
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+]
+
+_CLOUDFLARE_NETWORKS = [ipaddress.ip_network(c)
+                        for c in CLOUDFLARE_IPV4_RANGES]
+
+
+def is_cloudflare_ip(ip):
+    """True if the IPv4 address belongs to a published Cloudflare range."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in net for net in _CLOUDFLARE_NETWORKS)
+
+
+# Subdomain prefixes that often point straight at the origin server instead
+# of the CDN (forgotten DNS records are the classic origin leak).
+ORIGIN_HOSTNAMES = [
+    "mail", "ftp", "direct", "origin", "smtp", "pop", "imap", "webmail",
+    "cpanel", "cp", "ssh", "vpn", "remote", "admin", "beta", "dev",
+    "staging", "test", "old", "backup", "api", "static", "media", "img",
+    "files", "download", "git", "svn", "ns1", "ns2", "mx", "email",
+]
+
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>",
+                       re.IGNORECASE | re.DOTALL)
+
+
+def extract_title(body):
+    """Return the page <title> text, or None."""
+    if not body:
+        return None
+    m = _TITLE_RE.search(body)
+    if not m:
+        return None
+    title = re.sub(r"\s+", " ", m.group(1)).strip()
+    return title or None
+
+
+def resolve_host(host):
+    """Return a list of unique IPv4 addresses for host, [] on failure."""
+    try:
+        infos = socket.getaddrinfo(host, 443, socket.AF_INET,
+                                   socket.SOCK_STREAM)
+    except Exception:
+        return []
+    ips = []
+    for info in infos:
+        ip = info[4][0]
+        if ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def query_crtsh(domain, timeout=20):
+    """Collect historical subdomains from crt.sh Certificate Transparency.
+
+    Returns a sorted, deduplicated list of subdomain names, [] on failure.
+    """
+    url = "https://crt.sh/?q=%25.{}&output=json".format(
+        urllib.parse.quote(domain))
+    req = urllib.request.Request(
+        url, headers={"User-Agent": random.choice(USER_AGENTS)})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+    except Exception:
+        return []
+    names = set()
+    for entry in data:
+        for name in str(entry.get("name_value", "")).split("\n"):
+            name = name.strip().lower()
+            if name.startswith("*."):
+                name = name[2:]
+            if name == domain or name.endswith("." + domain):
+                names.add(name)
+    return sorted(names)
+
+
+def _decode_body(raw, headers):
+    """Undo chunked transfer encoding and gzip, best effort."""
+    body = raw
+    if headers.get("transfer-encoding", "").lower() == "chunked":
+        out = b""
+        buf = body
+        while True:
+            line, _, rest = buf.partition(b"\r\n")
+            try:
+                size = int(line.strip().split(b";")[0], 16)
+            except ValueError:
+                break
+            if size == 0:
+                break
+            out += rest[:size]
+            buf = rest[size + 2:]
+        body = out
+    if headers.get("content-encoding", "").lower() == "gzip":
+        try:
+            body = gzip.decompress(body)
+        except Exception:
+            pass
+    return body
+
+
+def fetch_direct_ip(ip, domain, timeout=10):
+    """GET https://<ip>/ with Host header and SNI set to the target domain.
+
+    Tries a verified TLS handshake first; on certificate mismatch it falls
+    back to an unverified handshake (the mismatch is expected when talking
+    to the origin directly and is recorded, not fatal). Returns a dict with
+    keys: ip, reachable, status, server, title, cert_matches, error.
+    """
+    result = {"ip": ip, "reachable": False, "status": None, "server": None,
+              "title": None, "cert_matches": None, "error": None}
+    request = (
+        "GET / HTTP/1.1\r\n"
+        "Host: {domain}\r\n"
+        "User-Agent: {ua}\r\n"
+        "Accept: text/html,*/*\r\n"
+        "Connection: close\r\n\r\n"
+    ).format(domain=domain, ua=random.choice(USER_AGENTS))
+
+    for verify in (True, False):
+        ctx = ssl.create_default_context()
+        if verify:
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+        else:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        sock = None
+        ssock = None
+        try:
+            sock = socket.create_connection((ip, 443), timeout=timeout)
+            ssock = ctx.wrap_socket(sock, server_hostname=domain)
+            ssock.settimeout(timeout)
+            ssock.sendall(request.encode("utf-8", errors="ignore"))
+            data = b""
+            while True:
+                chunk = ssock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > 2000000:
+                    break
+        except (ssl.SSLCertVerificationError, ssl.CertificateError):
+            continue  # cert mismatch: retry without verification
+        except Exception as e:
+            result["error"] = str(e)
+            return result
+        finally:
+            for s in (ssock, sock):
+                try:
+                    if s is not None:
+                        s.close()
+                except Exception:
+                    pass
+
+        head, _, raw_body = data.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        status = None
+        if lines and len(lines[0].split()) > 1:
+            try:
+                status = int(lines[0].split()[1])
+            except ValueError:
+                status = None
+        headers = {}
+        for line in lines[1:]:
+            if b":" in line:
+                key, _, val = line.partition(b":")
+                headers[key.decode("utf-8", "ignore").strip().lower()] = \
+                    val.decode("utf-8", "ignore").strip()
+        body = _decode_body(raw_body, headers).decode("utf-8",
+                                                      errors="ignore")
+        result.update({
+            "reachable": True,
+            "status": status,
+            "server": headers.get("server"),
+            "title": extract_title(body),
+            "cert_matches": verify,
+        })
+        return result
+
+    result["error"] = "TLS handshake failed (verified and unverified)"
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
 
@@ -227,6 +444,7 @@ class StealthScanner:
             "paths": {},
             "reflected_canary": None,
             "sql_error_probe": None,
+            "find_origin": None,
         }
 
     # -- request plumbing ---------------------------------------------------
@@ -340,10 +558,155 @@ class StealthScanner:
             log_ok("No SQL error strings in response")
         self._sleep_jitter()
 
+    # -- Cloudflare origin discovery ----------------------------------------
+
+    def find_origin(self):
+        """Try to find the real origin IP behind Cloudflare.
+
+        The honest way to 'bypass' Cloudflare is not to fight it, but to
+        find the origin server's real IP and talk to it directly. Returns
+        True when the discovery ran to completion, False on fatal errors
+        (e.g. DNS totally unavailable).
+        """
+        parsed = urllib.parse.urlparse(self.target)
+        domain = (parsed.netloc or "").split(":")[0].lower()
+        if not domain:
+            log_warn("Could not parse a domain from target URL")
+            return False
+
+        print("== Cloudflare origin discovery for {} ==".format(domain))
+        if self.proxy:
+            log_info("Note: direct-IP probing ignores --proxy by design")
+
+        # [1] Resolve the target and check whether it is on Cloudflare.
+        print("\n-- [1/5] Resolving target --")
+        target_ips = resolve_host(domain)
+        if not target_ips:
+            log_warn("Could not resolve {} (DNS unavailable?)".format(domain))
+            return False
+        cf_ips = [ip for ip in target_ips if is_cloudflare_ip(ip)]
+        print("    Resolved IPs: {}".format(", ".join(target_ips)))
+        if not cf_ips:
+            log_ok("Target does NOT appear to be behind Cloudflare "
+                   "({} not in Cloudflare ranges)".format(
+                       ", ".join(target_ips)))
+            self.report["find_origin"] = {
+                "domain": domain, "behind_cloudflare": False,
+                "cloudflare_ips": [], "candidates": [],
+            }
+            return True
+        log_warn("Target IS behind Cloudflare: {}".format(", ".join(cf_ips)))
+
+        # [2] Baseline: the Cloudflare-fronted response, for comparison.
+        print("\n-- [2/5] Baseline request (through Cloudflare) --")
+        base_status, base_headers, base_body = self.get(self.target + "/")
+        lowered = {k.lower(): v for k, v in base_headers.items()}
+        baseline = {"status": base_status,
+                    "server": lowered.get("server"),
+                    "title": extract_title(base_body)}
+        if base_status is None:
+            log_warn("Baseline request failed: {}".format(base_body))
+        else:
+            log_ok("Baseline: HTTP {} | Server: {} | Title: {}".format(
+                base_status, baseline["server"] or "-",
+                baseline["title"] or "-"))
+        self._sleep_jitter()
+
+        # [3] crt.sh Certificate Transparency: historical subdomains.
+        print("\n-- [3/5] Certificate Transparency (crt.sh) --")
+        subdomains = query_crtsh(domain)
+        if subdomains:
+            log_ok("Found {} historical subdomains".format(len(subdomains)))
+            for name in subdomains[:20]:
+                print("    - {}".format(name))
+            if len(subdomains) > 20:
+                print("    ... and {} more".format(len(subdomains) - 20))
+        else:
+            log_info("crt.sh returned nothing (offline or no certificates)")
+        self._sleep_jitter()
+
+        # [4] Probe origin-leaking hostnames for non-Cloudflare IPs.
+        print("\n-- [4/5] Probing origin-leaking hostnames --")
+        candidates = {}  # ip -> [hostnames that resolve to it]
+        for prefix in ORIGIN_HOSTNAMES:
+            host = "{}.{}".format(prefix, domain)
+            ips = resolve_host(host)
+            for ip in ips:
+                if not is_cloudflare_ip(ip):
+                    candidates.setdefault(ip, []).append(host)
+            time.sleep(0.2)
+        if not candidates:
+            log_info("No non-Cloudflare IPs found via hostname probing")
+        else:
+            for ip, hosts in sorted(candidates.items()):
+                log_ok("Candidate origin {} (via {})".format(
+                    ip, ", ".join(hosts)))
+
+        # [5] Verify each candidate with a direct HTTPS request.
+        print("\n-- [5/5] Verifying candidates (direct HTTPS, SNI={}) --"
+              .format(domain))
+        verified = []
+        for ip in sorted(candidates):
+            res = fetch_direct_ip(ip, domain, timeout=self.timeout)
+            if not res["reachable"]:
+                log_info("{} unreachable ({}) - discarded".format(
+                    ip, res["error"] or "no response"))
+                continue
+            title_match = bool(baseline.get("title") and res["title"] and
+                               baseline["title"].lower() ==
+                               res["title"].lower())
+            status_match = bool(baseline.get("status") and
+                               res["status"] == baseline["status"])
+            confidence = "HIGH" if title_match else "LOW"
+            entry = {
+                "ip": ip,
+                "via_hostnames": candidates[ip],
+                "confidence": confidence,
+                "status": res["status"],
+                "server": res["server"],
+                "title": res["title"],
+                "cert_matches_domain": res["cert_matches"],
+                "title_matches_baseline": title_match,
+                "status_matches_baseline": status_match,
+            }
+            verified.append(entry)
+            if confidence == "HIGH":
+                log_warn("HIGH confidence origin: {} (HTTP {} | title "
+                         "matches baseline)".format(ip, res["status"]))
+            else:
+                log_info("LOW confidence: {} (HTTP {} | title: {} | "
+                         "server: {})".format(
+                             ip, res["status"], res["title"] or "-",
+                             res["server"] or "-"))
+            if res["cert_matches"] is False:
+                log_info("    (TLS certificate does NOT match {} - "
+                         "expected for direct origin access)".format(domain))
+            self._sleep_jitter()
+
+        print("\n== Origin discovery summary ==")
+        if verified:
+            for entry in verified:
+                print("[{}] {}  (via {})".format(
+                    entry["confidence"], entry["ip"],
+                    ", ".join(entry["via_hostnames"])))
+        else:
+            print("[-] No origin IP confirmed.")
+        print("\nNote: if the origin firewall only accepts Cloudflare IPs, "
+              "direct access will fail. Then the correct approach is a real "
+              "browser session (e.g. FlareSolverr), not header tricks.")
+
+        self.report["find_origin"] = {
+            "domain": domain,
+            "behind_cloudflare": True,
+            "cloudflare_ips": cf_ips,
+            "crtsh_subdomains": subdomains,
+            "candidates": verified,
+        }
+        return True
+
     # -- main flow -----------------------------------------------------------
 
     def run(self):
-        print(BANNER)
         print("Target : {}".format(self.target))
         print("Delay  : {:.1f}-{:.1f}s random + jitter, sequential requests"
               .format(self.delay_min, self.delay_max))
@@ -404,6 +767,12 @@ def main(argv=None):
                         help="Optional proxy, e.g. http://127.0.0.1:8080")
     parser.add_argument("--output", default=None,
                         help="Write JSON report to this file")
+    parser.add_argument("--find-origin", action="store_true",
+                        help="Discover the real origin IP behind Cloudflare "
+                             "(standalone, or combined with --scan)")
+    parser.add_argument("--scan", action="store_true",
+                        help="Run the normal stealth scan (default unless "
+                             "--find-origin is given alone)")
     parser.add_argument("--version", action="version",
                         version="stealthscan {}".format(VERSION))
     args = parser.parse_args(argv)
@@ -421,7 +790,15 @@ def main(argv=None):
         timeout=args.timeout,
         proxy=args.proxy,
     )
-    ok = scanner.run()
+    print(BANNER)
+
+    ok = True
+    if args.find_origin:
+        ok = scanner.find_origin() and ok
+        if args.scan:
+            print("")
+    if args.scan or not args.find_origin:
+        ok = scanner.run() and ok
 
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
