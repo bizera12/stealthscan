@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="StealthScan banner">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#161b22" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="fade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#00ff88" stop-opacity="0.3"/>
+      <stop offset="1" stop-color="#00ff88" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="300" fill="#0d1117"/>
+  <rect width="1200" height="300" fill="url(#grid)"/>
+  <circle cx="1050" cy="150" r="92" fill="none" stroke="#00ff88" stroke-opacity="0.22" stroke-width="1.5"/>
+  <circle cx="1050" cy="150" r="56" fill="none" stroke="#00ff88" stroke-opacity="0.16" stroke-width="1.5"/>
+  <circle cx="1050" cy="150" r="6" fill="#00ff88"/>
+  <line x1="1050" y1="150" x2="1120" y2="90" stroke="#00ff88" stroke-opacity="0.35" stroke-width="1.5"/>
+  <text x="70" y="140" font-family="'DejaVu Sans Mono', monospace" font-size="72" font-weight="bold" fill="#00ff88">StealthScan</text>
+  <text x="72" y="188" font-family="'DejaVu Sans Mono', monospace" font-size="24" fill="#8b949e">Stealth web recon for authorized bug bounty</text>
+  <rect x="70" y="212" width="86" height="30" rx="6" fill="none" stroke="#00ff88" stroke-width="1.5"/>
+  <text x="113" y="233" font-family="'DejaVu Sans Mono', monospace" font-size="16" fill="#00ff88" text-anchor="middle">v4.0.0</text>
+  <rect x="0" y="262" width="1200" height="2" fill="url(#fade)"/>
+  <text x="70" y="288" font-family="'DejaVu Sans Mono', monospace" font-size="14" fill="#484f58">&gt;_ python3 stealthscan.py -u https://target.com</text>
+</svg>
