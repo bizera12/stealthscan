@@ -14,6 +14,13 @@ Performs a small set of read-only, low-profile checks against a web target:
   * Cloudflare origin discovery (--find-origin): find the real origin IP
     via Certificate Transparency and forgotten subdomains, then verify it
     with a direct HTTPS request (SNI + Host header set to the domain)
+  * Subdomain enumeration (--enum-subdomains): crt.sh + a built-in DNS
+    wordlist, with a liveness probe for each subdomain found
+  * Directory brute-force (--dir-brute): built-in or custom wordlist of
+    common paths, reporting only interesting statuses (200/3xx/401/403)
+  * JS endpoint finder (--js-scan): downloads the page's scripts and
+    extracts API endpoints and potential secrets (heuristics only -
+    verify anything it flags manually)
 
 Everything is done with plain sequential GET requests, realistic headers,
 random delays and jitter, so the scan stays quiet and does not hammer the
@@ -44,7 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 
 BANNER = r"""
    _____ _             _ _   _ ____
@@ -173,6 +180,68 @@ SQL_ERROR_PATTERNS = [
     "syntax error",
     "odbc drivers error",
     "microsoft ole db provider",
+]
+
+# Subdomain prefixes for the --enum-subdomains DNS wordlist.
+SUBDOMAIN_WORDLIST = [
+    "www", "mail", "ftp", "api", "dev", "staging", "test", "admin",
+    "blog", "shop", "app", "portal", "secure", "login", "auth", "cdn",
+    "static", "media", "img", "files", "support", "help", "docs",
+    "status", "beta", "demo", "old", "new", "m", "mobile", "webmail",
+    "remote", "vpn", "git", "jira", "confluence", "ci", "jenkins",
+    "db", "ns1", "ns2", "mx", "smtp",
+]
+
+# Built-in directory wordlist for --dir-brute (~80 common paths).
+DIR_WORDLIST = [
+    "admin", "administrator", "login", "login.php", "log-in", "signin",
+    "dashboard", "panel", "control", "config", "configuration",
+    "backup", "backups", "db", "database", ".git", ".env", ".htaccess",
+    "api", "api/v1", "api/v2", "v1", "v2", "uploads", "upload", "files",
+    "static", "assets", "images", "img", "css", "js", "includes", "inc",
+    "lib", "src", "test", "tests", "dev", "staging", "old", "new",
+    "tmp", "temp", "private", "secret", "hidden", "server-status",
+    "phpinfo.php", "info.php", "robots.txt", "sitemap.xml",
+    ".well-known", "wp-admin", "wp-login.php", "wordpress",
+    "administrator/index.php", "cgi-bin", "bin", "shell", "console",
+    "manage", "manager", "system", "app", "apps", "web", "site",
+    "cms", "editor", "install", "setup", "update", "maintenance",
+    "debug", "health", "status", "metrics", "actuator/health",
+    "admin.php",
+]
+
+# -- JS endpoint finder (--js-scan) -----------------------------------------
+
+# <script src="..."> extraction (single or double quotes, relative or
+# absolute). data: URIs are skipped later.
+SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src\s*=\s*["']([^"']+)["']""",
+                           re.IGNORECASE)
+
+# Absolute URLs found inside JS source.
+JS_ABSOLUTE_URL_RE = re.compile(
+    r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
+
+# Root-relative API-style paths found inside JS source.
+JS_PATH_RE = re.compile(
+    r"""["'`](/(?:api|v\d+|graphql|auth|admin|users?|accounts?|static|assets|actuator)[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*)["'`]""")
+
+# Potential-secret heuristics. These are PATTERNS, not proof: anything
+# matched is labelled POTENTIAL and must be verified manually. Matched
+# snippets are truncated to 80 characters in output.
+SECRET_PATTERNS = [
+    ("api_key",
+     re.compile(r"""api[_-]?key\s*[:=]\s*['"][^'"]{8,}['"]""",
+                re.IGNORECASE)),
+    ("secret",
+     re.compile(r"""secret\s*[:=]\s*['"][^'"]{8,}['"]""", re.IGNORECASE)),
+    ("token",
+     re.compile(r"""token\s*[:=]\s*['"][^'"]{8,}['"]""", re.IGNORECASE)),
+    ("password",
+     re.compile(r"""password\s*[:=]\s*['"][^'"]{4,}['"]""", re.IGNORECASE)),
+    ("aws_access_key", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("private_key",
+     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("slack_token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
 ]
 
 
@@ -425,6 +494,18 @@ def random_headers():
     }
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that refuses to follow redirects.
+
+    Returning None makes urllib raise HTTPError with the original 3xx
+    status, so the caller sees the raw redirect status and Location
+    header instead of the final page.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class StealthScanner:
     """Sequential, low-profile scanner. One request at a time, with jitter."""
 
@@ -435,6 +516,11 @@ class StealthScanner:
         self.delay_max = delay_max
         self.timeout = timeout
         self.proxy = proxy
+        # Cached homepage fetch (run() fills these; js_scan reuses them so
+        # the homepage is not fetched twice when --scan and --js-scan run
+        # together).
+        self.homepage_body = None
+        self.homepage_status = None
         self.report = {
             "tool": "stealthscan",
             "version": VERSION,
@@ -445,28 +531,38 @@ class StealthScanner:
             "reflected_canary": None,
             "sql_error_probe": None,
             "find_origin": None,
+            "subdomains": None,
+            "dir_brute": None,
+            "js_scan": None,
         }
 
     # -- request plumbing ---------------------------------------------------
 
-    def _opener(self):
+    def _opener(self, follow_redirects=True):
         if self.proxy:
-            handler = urllib.request.ProxyHandler(
-                {"http": self.proxy, "https": self.proxy})
+            handlers = [urllib.request.ProxyHandler(
+                {"http": self.proxy, "https": self.proxy})]
         else:
-            handler = urllib.request.ProxyHandler({})
-        return urllib.request.build_opener(handler)
+            handlers = [urllib.request.ProxyHandler({})]
+        if not follow_redirects:
+            handlers.append(_NoRedirect())
+        return urllib.request.build_opener(*handlers)
 
     def _sleep_jitter(self):
         delay = random.uniform(self.delay_min, self.delay_max)
         time.sleep(delay)
 
-    def get(self, url):
-        """One quiet GET. Returns (status, headers_dict, body_text)."""
+    def get(self, url, follow_redirects=True):
+        """One quiet GET. Returns (status, headers_dict, body_text).
+
+        With follow_redirects=False the raw 3xx status and its Location
+        header are returned instead of following the redirect.
+        """
         req = urllib.request.Request(url, headers=random_headers(),
                                      method="GET")
         try:
-            with self._opener().open(req, timeout=self.timeout) as resp:
+            with self._opener(follow_redirects).open(
+                    req, timeout=self.timeout) as resp:
                 body = resp.read().decode("utf-8", errors="ignore")
                 return resp.status, dict(resp.headers), body
         except urllib.error.HTTPError as e:
@@ -704,6 +800,243 @@ class StealthScanner:
         }
         return True
 
+    # -- Subdomain enumeration ----------------------------------------------
+
+    def enum_subdomains(self):
+        """Enumerate subdomains via crt.sh + DNS wordlist, probe liveness.
+
+        Returns True on completion. Results go to report["subdomains"].
+        """
+        parsed = urllib.parse.urlparse(self.target)
+        domain = (parsed.netloc or "").split(":")[0].lower()
+        if not domain:
+            log_warn("Could not parse a domain from target URL")
+            return False
+
+        print("== Subdomain enumeration for {} ==".format(domain))
+
+        # [1] Historical subdomains from Certificate Transparency.
+        print("\n-- crt.sh (Certificate Transparency) --")
+        discovered = {}
+        for name in query_crtsh(domain):
+            discovered[name] = resolve_host(name)
+        if discovered:
+            log_ok("crt.sh returned {} historical subdomains"
+                   .format(len(discovered)))
+        else:
+            log_info("crt.sh returned nothing (offline or no certificates)")
+
+        # [2] Built-in DNS wordlist.
+        print("\n-- DNS wordlist ({} names) --".format(len(SUBDOMAIN_WORDLIST)))
+        found_by_dns = 0
+        for prefix in SUBDOMAIN_WORDLIST:
+            host = "{}.{}".format(prefix, domain)
+            if host not in discovered:
+                ips = resolve_host(host)
+                if ips:
+                    discovered[host] = ips
+                    found_by_dns += 1
+            time.sleep(0.1)
+        log_ok("DNS wordlist found {} additional subdomains"
+               .format(found_by_dns))
+
+        if not discovered:
+            log_info("No subdomains found at all")
+            self.report["subdomains"] = []
+            return True
+
+        # [3] Liveness probe for each subdomain (https, fallback http).
+        print("\n-- Probing {} subdomains (one GET each) --"
+              .format(len(discovered)))
+        results = []
+        for sub in sorted(discovered):
+            ips = discovered[sub]
+            behind_cf = any(is_cloudflare_ip(ip) for ip in ips)
+            status = None
+            for scheme in ("https", "http"):
+                st, _, _ = self.get("{}://{}/".format(scheme, sub))
+                if st is not None:
+                    status = st
+                    break
+            live = status is not None
+            results.append({
+                "subdomain": sub,
+                "ips": ips,
+                "live": live,
+                "status": status,
+                "behind_cloudflare": behind_cf,
+            })
+            ip_show = ips[0] if ips else "-"
+            cf_tag = " [Cloudflare]" if behind_cf else ""
+            if live:
+                log_ok("{:<40} {:<15} HTTP {}{}".format(
+                    sub, ip_show, status, cf_tag))
+            else:
+                log_info("{:<40} {:<15} unreachable{}".format(
+                    sub, ip_show, cf_tag))
+            self._sleep_jitter()
+
+        live_count = sum(1 for r in results if r["live"])
+        print("\n{} subdomains total, {} live.".format(len(results),
+                                                       live_count))
+        self.report["subdomains"] = results
+        return True
+
+    # -- Directory brute-force ----------------------------------------------
+
+    def dir_brute(self, wordlist_file=None):
+        """Brute-force common paths (built-in or custom wordlist).
+
+        Reports only interesting statuses (200, 3xx, 401, 403); 404s and
+        other misses are counted quietly. Results go to report["dir_brute"].
+        """
+        if wordlist_file:
+            try:
+                with open(wordlist_file, "r", encoding="utf-8",
+                          errors="ignore") as f:
+                    paths = []
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#"):
+                            paths.append(line)
+            except OSError as e:
+                log_warn("Could not read wordlist {}: {}".format(
+                    wordlist_file, e))
+                return False
+        else:
+            paths = list(DIR_WORDLIST)
+
+        print("== Directory brute-force: {} paths on {} ==".format(
+            len(paths), self.target))
+        if not wordlist_file:
+            log_info("Built-in wordlist. Use --wordlist for a custom one.")
+        print("    (Tip: dir brute-force is noisy by nature - use higher "
+              "--delay-min / --delay-max on real targets.)")
+
+        findings = []
+        ignored = 0
+        for raw in paths:
+            path = "/" + raw.lstrip("/")
+            url = self.target + path
+            status, headers, _ = self.get(url, follow_redirects=False)
+            if status in (200, 301, 302, 307, 308, 401, 403):
+                lowered = {k.lower(): v for k, v in headers.items()}
+                entry = {"path": path, "status": status}
+                if status in (301, 302, 307, 308):
+                    entry["location"] = lowered.get("location")
+                findings.append(entry)
+                if status == 200:
+                    log_warn("{}  -> 200  [EXISTS]".format(path))
+                elif status in (301, 302, 307, 308):
+                    log_info("{}  -> {}  [redirect -> {}]".format(
+                        path, status, lowered.get("location") or "-"))
+                elif status == 403:
+                    log_info("{}  -> 403  [forbidden - exists?]".format(path))
+                else:
+                    log_info("{}  -> 401  [auth required]".format(path))
+            else:
+                ignored += 1
+            self._sleep_jitter()
+
+        print("\n{} interesting, {} ignored (404/other)."
+              .format(len(findings), ignored))
+        self.report["dir_brute"] = findings
+        return True
+
+    # -- JS endpoint finder --------------------------------------------------
+
+    def js_scan(self):
+        """Download page scripts, extract endpoints + potential secrets.
+
+        Secrets are heuristics only (POTENTIAL - verify manually) and are
+        printed truncated to 80 chars. Results go to report["js_scan"].
+        """
+        print("== JS endpoint finder for {} ==".format(self.target))
+
+        # Reuse the homepage fetch from --scan when available.
+        if self.homepage_body is not None:
+            status, body = self.homepage_status, self.homepage_body
+        else:
+            status, _, body = self.get(self.target + "/")
+        if status is None:
+            log_warn("Could not fetch homepage: {}".format(body))
+            return False
+
+        srcs = SCRIPT_SRC_RE.findall(body)
+        urls = []
+        for src in srcs:
+            src = src.strip()
+            if not src or src.lower().startswith("data:"):
+                continue
+            full = urllib.parse.urljoin(self.target + "/", src)
+            if full not in urls:
+                urls.append(full)
+        urls = urls[:10]
+        if not urls:
+            log_info("No external <script src> tags found on the homepage")
+            self.report["js_scan"] = []
+            return True
+        log_ok("Found {} external script(s) (capped at 10)".format(len(urls)))
+
+        results = []
+        for js_url in urls:
+            st, _, js_body = self.get(js_url)
+            if st is None:
+                log_info("{} - could not fetch".format(js_url))
+                results.append({"script_url": js_url, "status": None,
+                                "endpoints": [], "potential_secrets": []})
+                self._sleep_jitter()
+                continue
+            if len(js_body.encode("utf-8", errors="ignore")) > 1000000:
+                log_info("{} - skipped (over 1 MB)".format(js_url))
+                results.append({"script_url": js_url, "status": st,
+                                "endpoints": [], "potential_secrets": [],
+                                "skipped": "over 1 MB"})
+                self._sleep_jitter()
+                continue
+
+            endpoints = []
+            for match in JS_ABSOLUTE_URL_RE.findall(js_body):
+                if match not in endpoints:
+                    endpoints.append(match)
+            for match in JS_PATH_RE.findall(js_body):
+                if match not in endpoints:
+                    endpoints.append(match)
+            endpoints = endpoints[:50]
+
+            secrets = []
+            seen = set()
+            for kind, pattern in SECRET_PATTERNS:
+                for match in pattern.findall(js_body):
+                    snippet = match[:80]
+                    if (kind, snippet) not in seen:
+                        seen.add((kind, snippet))
+                        secrets.append({"type": kind, "snippet": snippet})
+
+            print("\n-- {} (HTTP {}) --".format(js_url, st))
+            if endpoints:
+                log_ok("{} endpoint(s) found:".format(len(endpoints)))
+                for ep in endpoints[:15]:
+                    print("    - {}".format(ep))
+                if len(endpoints) > 15:
+                    print("    ... and {} more (see JSON report)".format(
+                        len(endpoints) - 15))
+            else:
+                log_info("No endpoints found")
+            if secrets:
+                for s in secrets:
+                    log_warn("POTENTIAL {} (verify manually): {}".format(
+                        s["type"], s["snippet"]))
+            else:
+                log_ok("No potential secrets found")
+            results.append({"script_url": js_url, "status": st,
+                            "endpoints": endpoints,
+                            "potential_secrets": secrets})
+            self._sleep_jitter()
+
+        self.report["js_scan"] = results
+        return True
+
     # -- main flow -----------------------------------------------------------
 
     def run(self):
@@ -716,6 +1049,8 @@ class StealthScanner:
 
         print("== [1/5] Baseline request + WAF fingerprint ==")
         status, headers, body = self.get(self.target + "/")
+        self.homepage_status = status
+        self.homepage_body = body
         if status is None:
             log_warn("Target unreachable: {}".format(body))
             return False
@@ -773,6 +1108,18 @@ def main(argv=None):
     parser.add_argument("--scan", action="store_true",
                         help="Run the normal stealth scan (default unless "
                              "--find-origin is given alone)")
+    parser.add_argument("--enum-subdomains", action="store_true",
+                        help="Enumerate subdomains via crt.sh + a built-in "
+                             "DNS wordlist, probe each for liveness")
+    parser.add_argument("--dir-brute", action="store_true",
+                        help="Brute-force common directories/paths "
+                             "(built-in wordlist, or --wordlist <file>)")
+    parser.add_argument("--wordlist", default=None,
+                        help="Custom wordlist file for --dir-brute "
+                             "(one path per line)")
+    parser.add_argument("--js-scan", action="store_true",
+                        help="Download page scripts and extract API "
+                             "endpoints and potential secrets")
     parser.add_argument("--version", action="version",
                         version="stealthscan {}".format(VERSION))
     args = parser.parse_args(argv)
@@ -792,13 +1139,34 @@ def main(argv=None):
     )
     print(BANNER)
 
-    ok = True
+    # Sections to run, in order. The normal scan runs when --scan is given
+    # or when no feature flag was given at all (default behaviour).
+    todo = []
     if args.find_origin:
-        ok = scanner.find_origin() and ok
-        if args.scan:
+        todo.append("origin")
+    if args.enum_subdomains:
+        todo.append("enum")
+    if args.dir_brute:
+        todo.append("dir")
+    if args.js_scan:
+        todo.append("js")
+    if args.scan or not todo:
+        todo.append("scan")
+
+    ok = True
+    for i, section in enumerate(todo):
+        if i > 0:
             print("")
-    if args.scan or not args.find_origin:
-        ok = scanner.run() and ok
+        if section == "origin":
+            ok = scanner.find_origin() and ok
+        elif section == "enum":
+            ok = scanner.enum_subdomains() and ok
+        elif section == "dir":
+            ok = scanner.dir_brute(wordlist_file=args.wordlist) and ok
+        elif section == "js":
+            ok = scanner.js_scan() and ok
+        elif section == "scan":
+            ok = scanner.run() and ok
 
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:

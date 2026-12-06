@@ -14,6 +14,9 @@ StealthScan performs a small set of read-only, low-profile checks over plain seq
 4. **Reflected-input probe** — sends a unique canary string as a query parameter and reports whether it is reflected in the response (an XSS indicator only — no script is executed).
 5. **SQL-error probe** — appends a single quote to a parameter and checks the response for common SQL error strings (detection only, no exploitation).
 6. **Cloudflare origin discovery (`--find-origin`)** — finds the real origin IP behind Cloudflare via Certificate Transparency (crt.sh) and forgotten subdomains (`mail`, `ftp`, `direct`, `origin`, …), then verifies each candidate with a direct HTTPS request (SNI + `Host` header set to the domain) and scores it HIGH/LOW by comparing title and status against the Cloudflare-fronted response.
+7. **Subdomain enumeration (`--enum-subdomains`)** — collects subdomains from crt.sh plus a built-in DNS wordlist (~40 common names), resolves each, probes it for liveness (one GET, https then http fallback), and marks whether it sits behind Cloudflare.
+8. **Directory brute-force (`--dir-brute`)** — checks a built-in wordlist of ~80 common paths (or a custom wordlist via `--wordlist`) and reports only interesting statuses: 200, redirects (with `Location`), 401, 403. 404s are counted quietly.
+9. **JS endpoint finder (`--js-scan`)** — downloads the page's `<script src>` files (max 10, max 1 MB each) and extracts absolute URLs and API-style paths (`/api/...`, `/v1/...`, `/graphql`, …) plus potential secrets (api keys, tokens, passwords, AWS keys, private keys, Slack tokens — heuristics only, flagged POTENTIAL for manual review).
 
 ## How it stays stealthy
 
@@ -51,6 +54,51 @@ python3 stealthscan.py -u https://target.com --find-origin
 python3 stealthscan.py -u https://target.com --find-origin --scan --output report.json
 ```
 
+## New in v3: subdomains, dir brute-force, JS endpoints
+
+All three flags can be combined with each other and with `--scan` / `--find-origin`. Findings land in the JSON report under `subdomains`, `dir_brute` and `js_scan`.
+
+### Subdomain enumeration (`--enum-subdomains`)
+
+```bash
+python3 stealthscan.py -u https://target.com --enum-subdomains
+```
+
+1. Queries **crt.sh** (Certificate Transparency) for historical subdomains.
+2. Tries a built-in DNS wordlist (~40 names: `www`, `mail`, `api`, `dev`, `staging`, `admin`, `blog`, `shop`, `app`, `portal`, `vpn`, `git`, `jira`, …).
+3. Resolves every unique subdomain, probes it with one GET (https, falling back to http), and marks whether it is behind Cloudflare.
+
+Output is a table: subdomain, IP, live status, HTTP status, behind-Cloudflare yes/no.
+
+**Limits:** crt.sh only knows subdomains that ever had a certificate issued; the DNS wordlist only covers common names. A subdomain that never had a cert and isn't in the wordlist will not be found. Liveness probing is sequential, so a target with hundreds of subdomains takes a while — that is intentional (polite beats fast).
+
+### Directory brute-force (`--dir-brute`, `--wordlist`)
+
+```bash
+# Built-in wordlist (~80 paths)
+python3 stealthscan.py -u https://target.com --dir-brute
+
+# Custom wordlist (one path per line; blank lines and # comments skipped)
+python3 stealthscan.py -u https://target.com --dir-brute --wordlist mylist.txt
+```
+
+Reports only interesting statuses: **200** (exists), **301/302/307/308** (redirect, with the `Location` header recorded), **401** (auth required), **403** (forbidden — the path probably exists). 404s and other misses are counted quietly at the end.
+
+**Limits:** dir brute-force is noisy by nature — ~80 requests even with the built-in list. On real targets use higher delays (`--delay-min 2 --delay-max 5`) and prefer a small targeted wordlist over a giant one. A 200 on a path does not mean it is vulnerable; it only means the path exists.
+
+### JS endpoint finder (`--js-scan`)
+
+```bash
+python3 stealthscan.py -u https://target.com --js-scan
+```
+
+Downloads the homepage's external `<script src>` files (max 10 files, max 1 MB each) and extracts:
+
+- **Endpoints:** absolute `https://…` URLs and root-relative API-style paths (`/api/…`, `/v1/…`, `/graphql`, `/auth`, `/admin`, …), deduplicated, capped at 50 per file.
+- **Potential secrets:** `api_key` / `secret` / `token` / `password` assignments, AWS access keys (`AKIA…`), private-key headers, Slack tokens. Every match is labelled **POTENTIAL** and the snippet is truncated to 80 characters — these are regex heuristics, not proof. Most matches turn out to be test values, placeholders, or public keys. Verify manually before reporting anything.
+
+**Limits:** only scripts linked from the homepage are fetched (inline `<script>` blocks are not analysed, and scripts loaded dynamically by other scripts are not followed). Minified bundles can produce false-positive secret matches.
+
 ## Requirements
 
 - Python 3.7+ — nothing else. No pip packages needed.
@@ -79,6 +127,19 @@ python3 stealthscan.py -u https://target.com --find-origin
 
 # Origin discovery + full scan, with JSON report
 python3 stealthscan.py -u https://target.com --find-origin --scan --output report.json
+
+# Subdomain enumeration
+python3 stealthscan.py -u https://target.com --enum-subdomains
+
+# Directory brute-force (built-in wordlist, or custom one)
+python3 stealthscan.py -u https://target.com --dir-brute
+python3 stealthscan.py -u https://target.com --dir-brute --wordlist mylist.txt
+
+# JS endpoint + potential-secret finder
+python3 stealthscan.py -u https://target.com --js-scan
+
+# Everything at once
+python3 stealthscan.py -u https://target.com --scan --find-origin --enum-subdomains --dir-brute --js-scan --output report.json
 ```
 
 ### Options
@@ -88,6 +149,10 @@ python3 stealthscan.py -u https://target.com --find-origin --scan --output repor
 | `-u, --url` | *(required)* | Target base URL, e.g. `https://target.com` |
 | `--find-origin` | — | Discover the real origin IP behind Cloudflare (standalone, or with `--scan`) |
 | `--scan` | — | Run the normal stealth scan (default unless `--find-origin` is given alone) |
+| `--enum-subdomains` | — | Enumerate subdomains via crt.sh + DNS wordlist, probe each for liveness |
+| `--dir-brute` | — | Brute-force common directories/paths (built-in wordlist, or `--wordlist <file>`) |
+| `--wordlist` | — | Custom wordlist file for `--dir-brute` (one path per line) |
+| `--js-scan` | — | Download page scripts, extract API endpoints and potential secrets |
 | `--delay-min` | `1.0` | Minimum delay between requests (seconds) |
 | `--delay-max` | `3.0` | Maximum delay between requests (seconds) |
 | `--timeout` | `10` | Request timeout (seconds) |
